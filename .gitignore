@@ -3,6 +3,7 @@ uploads/
 PHPMailer/
 .htaccess
 vendor/
+database/seeds/
 api/reports/logs/
 api/task/d4me/logs/
 api/task/logs/
