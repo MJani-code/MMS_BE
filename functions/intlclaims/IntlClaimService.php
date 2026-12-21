@@ -6,6 +6,7 @@ class IntlClaimService
     const CLAIMANT_TYPES = ['Feladó / Shipper', 'Címzett / Consignee'];
     const CORRECTION_SUFFIXES = ['', 'JAV', 'J'];
     const NO_AWB_VALUE = 'Melléklet szerint / According to attachment';
+    const CLAIM_STATUSES = ['open', 'in_progress', 'done', 'finance_handover', 'closed'];
 
     private $conn;
 
@@ -17,7 +18,7 @@ class IntlClaimService
     public function list(array $filters)
     {
         $allowedFilters = [
-            'page', 'limit', 'handlerId', 'serviceType', 'financeStatusId', 'resultId',
+            'page', 'limit', 'handlerId', 'serviceType', 'financeStatusId', 'resultId', 'reasonId',
             'sapCode', 'awbNumber', 'protocolYear', 'from', 'to',
         ];
         if (array_diff(array_keys($filters), $allowedFilters)) {
@@ -32,6 +33,7 @@ class IntlClaimService
             'handlerId' => 'c.handler_id',
             'financeStatusId' => 'c.finance_status_id',
             'resultId' => 'c.result_id',
+            'reasonId' => 'c.reason_id',
             'protocolYear' => 'c.protocol_year',
         ] as $key => $column) {
             if (array_key_exists($key, $filters)) {
@@ -139,20 +141,19 @@ class IntlClaimService
 
         $this->conn->beginTransaction();
         try {
-            $data['protocolSeq'] = $this->allocateProtocolSeq();
-            $this->ensureProtocolIsFree($data['protocolSeq']);
+            $data['protocolSeq'] = null;
             $stmt = $this->conn->prepare(
                 "INSERT INTO tbl_intl_claim_case
                     (protocol_seq, protocol_type_id, protocol_sub_seq, protocol_year, handler_id, service_type, sender_name,
                      cost_bearer_name, consignee_name, claimant_type, awb_number, folder_path, sap_code,
                      weight_data, protocol_date, event_date, event_date_type_id, invoice_fulfillment_date,
-                     result_id, investigation_text, amount_huf, amount_eur, exchange_rate, rate_date, note,
+                     result_id, reason_id, investigation_text, amount_huf, amount_eur, exchange_rate, rate_date, note,
                      finance_handover_date, finance_note, epos_invoiced, finance_status_id, created_by)
                  VALUES
                     (:protocolSeq, :protocolTypeId, :protocolSubSeq, :protocolYear, :handlerId, :serviceType, :senderName,
                      :costBearerName, :consigneeName, :claimantType, :awbNumber, :folderPath, :sapCode,
                      :weightData, :protocolDate, :eventDate, :eventDateTypeId, :invoiceFulfillmentDate,
-                     :resultId, :investigationText, :amountHuf, :amountEur, :exchangeRate, :rateDate, :note,
+                     :resultId, :reasonId, :investigationText, :amountHuf, :amountEur, :exchangeRate, :rateDate, :note,
                      :financeHandoverDate, :financeNote, :eposInvoiced, :financeStatusId, :createdBy)"
             );
             $stmt->execute($data);
@@ -176,63 +177,67 @@ class IntlClaimService
     public function update($intlClaimId, array $input, $userId)
     {
         $intlClaimId = apiPositiveId($intlClaimId, 'intlClaimId');
-        $existing = $this->getCaseRow($intlClaimId);
         $data = $this->validateCaseInput($input, false);
         if (!$data) {
             throw new InvalidArgumentException('Nincs frissíthető mező.');
         }
-        if (array_key_exists('senderName', $data)) {
-            $data = array_merge($data, $this->resolveSenderData($data['senderName']));
-        }
-        $this->validateReferences($data);
-
-        $current = $this->caseRowToInput($existing);
-        $merged = array_merge($current, $data);
-        if (array_key_exists('awbNumber', $data) && $data['awbNumber'] !== $existing['awb_number']) {
-            foreach ($this->getDocuments($intlClaimId) as $document) {
-                $this->ensureDocumentIsUnique($data['awbNumber'], $document['documentTypeId'], $document['correctionSuffix'], $document['documentId']);
-            }
-        }
-
-        $amountsTouched = (bool)array_intersect(['amountHuf', 'amountEur', 'eventDate', 'rateDate'], array_keys($data));
-        if ($amountsTouched) {
-            $rateDate = $data['rateDate'] ?? $data['eventDate'] ?? $current['rateDate'];
-            $huf = $data['amountHuf'] ?? null;
-            $eur = $data['amountEur'] ?? null;
-            // Ha egyik összeg sem szerepel a kérésben, a meglévő HUF összeg marad az irányadó.
-            if ($huf === null && $eur === null) {
-                $huf = $existing['amount_huf'];
-            }
-            $data = array_merge($data, $this->resolveAmounts($huf, $eur, $rateDate));
-        }
-
-        $columns = [
-            'protocolTypeId' => 'protocol_type_id', 'protocolSeq' => 'protocol_seq',
-            'protocolSubSeq' => 'protocol_sub_seq', 'protocolYear' => 'protocol_year',
-            'handlerId' => 'handler_id', 'serviceType' => 'service_type', 'senderName' => 'sender_name',
-            'costBearerName' => 'cost_bearer_name', 'consigneeName' => 'consignee_name',
-            'claimantType' => 'claimant_type', 'awbNumber' => 'awb_number', 'folderPath' => 'folder_path',
-            'sapCode' => 'sap_code', 'weightData' => 'weight_data', 'protocolDate' => 'protocol_date',
-            'eventDate' => 'event_date', 'eventDateTypeId' => 'event_date_type_id',
-            'invoiceFulfillmentDate' => 'invoice_fulfillment_date', 'resultId' => 'result_id',
-            'investigationText' => 'investigation_text', 'amountHuf' => 'amount_huf', 'amountEur' => 'amount_eur',
-            'exchangeRate' => 'exchange_rate', 'rateDate' => 'rate_date', 'note' => 'note',
-            'financeHandoverDate' => 'finance_handover_date', 'financeNote' => 'finance_note',
-            'eposInvoiced' => 'epos_invoiced', 'financeStatusId' => 'finance_status_id',
-        ];
-        $sets = [];
-        $parameters = [];
-        foreach ($data as $key => $value) {
-            $sets[] = $columns[$key] . ' = :' . $key;
-            $parameters[':' . $key] = $value;
-        }
-        $sets[] = 'updated_by = :updatedBy';
-        $sets[] = 'updated_at = CURRENT_TIMESTAMP';
-        $parameters[':updatedBy'] = (string)$userId;
-        $parameters[':id'] = $intlClaimId;
-
         $this->conn->beginTransaction();
         try {
+            $existing = $this->getCaseRow($intlClaimId, true);
+            if (array_key_exists('senderName', $data)) {
+                $data = array_merge($data, $this->resolveSenderData($data['senderName']));
+            }
+            $this->validateReferences($data);
+
+            $current = $this->caseRowToInput($existing);
+            if (($data['status'] ?? null) === 'finance_handover' && $current['protocolSeq'] === null) {
+                $data['protocolSeq'] = $this->allocateProtocolSeq();
+                $this->ensureProtocolIsFree($data['protocolSeq']);
+            }
+            $merged = array_merge($current, $data);
+            if (array_key_exists('awbNumber', $data) && $data['awbNumber'] !== $existing['awb_number']) {
+                foreach ($this->getDocuments($intlClaimId) as $document) {
+                    $this->ensureDocumentIsUnique($data['awbNumber'], $document['documentTypeId'], $document['correctionSuffix'], $document['documentId']);
+                }
+            }
+
+            $amountsTouched = (bool)array_intersect(['amountHuf', 'amountEur', 'eventDate', 'rateDate'], array_keys($data));
+            if ($amountsTouched) {
+                $rateDate = $data['rateDate'] ?? $data['eventDate'] ?? $current['rateDate'];
+                $huf = $data['amountHuf'] ?? null;
+                $eur = $data['amountEur'] ?? null;
+                // Ha egyik összeg sem szerepel a kérésben, a meglévő HUF összeg marad az irányadó.
+                if ($huf === null && $eur === null) {
+                    $huf = $existing['amount_huf'];
+                }
+                $data = array_merge($data, $this->resolveAmounts($huf, $eur, $rateDate));
+            }
+
+            $columns = [
+                'protocolTypeId' => 'protocol_type_id', 'protocolSeq' => 'protocol_seq', 'status' => 'status',
+                'protocolSubSeq' => 'protocol_sub_seq', 'protocolYear' => 'protocol_year',
+                'handlerId' => 'handler_id', 'serviceType' => 'service_type', 'senderName' => 'sender_name',
+                'costBearerName' => 'cost_bearer_name', 'consigneeName' => 'consignee_name',
+                'claimantType' => 'claimant_type', 'awbNumber' => 'awb_number', 'folderPath' => 'folder_path',
+                'sapCode' => 'sap_code', 'weightData' => 'weight_data', 'protocolDate' => 'protocol_date',
+                'eventDate' => 'event_date', 'eventDateTypeId' => 'event_date_type_id',
+                'invoiceFulfillmentDate' => 'invoice_fulfillment_date', 'resultId' => 'result_id', 'reasonId' => 'reason_id',
+                'investigationText' => 'investigation_text', 'amountHuf' => 'amount_huf', 'amountEur' => 'amount_eur',
+                'exchangeRate' => 'exchange_rate', 'rateDate' => 'rate_date', 'note' => 'note',
+                'financeHandoverDate' => 'finance_handover_date', 'financeNote' => 'finance_note',
+                'eposInvoiced' => 'epos_invoiced', 'financeStatusId' => 'finance_status_id',
+            ];
+            $sets = [];
+            $parameters = [];
+            foreach ($data as $key => $value) {
+                $sets[] = $columns[$key] . ' = :' . $key;
+                $parameters[':' . $key] = $value;
+            }
+            $sets[] = 'updated_by = :updatedBy';
+            $sets[] = 'updated_at = CURRENT_TIMESTAMP';
+            $parameters[':updatedBy'] = (string)$userId;
+            $parameters[':id'] = $intlClaimId;
+
             $stmt = $this->conn->prepare(
                 'UPDATE tbl_intl_claim_case SET ' . implode(', ', $sets) . ' WHERE intl_claim_id = :id AND is_deleted = 0'
             );
@@ -255,9 +260,9 @@ class IntlClaimService
     public function delete($intlClaimId, $userId)
     {
         $intlClaimId = apiPositiveId($intlClaimId, 'intlClaimId');
-        $this->getCaseRow($intlClaimId);
         $this->conn->beginTransaction();
         try {
+            $this->getCaseRow($intlClaimId, true);
             foreach (['tbl_intl_claim_document', 'tbl_intl_claim_liability', 'tbl_intl_claim_case'] as $table) {
                 $stmt = $this->conn->prepare(
                     "UPDATE $table SET is_deleted = 1, updated_by = :updatedBy, updated_at = CURRENT_TIMESTAMP
@@ -287,6 +292,10 @@ class IntlClaimService
             'investigationResults' => $select(
                 'SELECT result_id AS id, short_hu AS shortHu, short_en AS shortEn, long_text AS description
                  FROM tbl_intl_investigation_result ORDER BY result_id'
+            ),
+            'investigationReasons' => $select(
+                'SELECT reason_id AS id, short_hu AS shortHu, short_en AS shortEn, long_text AS description
+                 FROM tbl_intl_investigation_reason ORDER BY reason_id'
             ),
             'eventDateTypes' => $select('SELECT event_date_type_id AS id, type_name AS name FROM tbl_intl_event_date_type ORDER BY event_date_type_id'),
             'financeStatuses' => $select('SELECT finance_status_id AS id, status_name AS name FROM tbl_intl_finance_status ORDER BY finance_status_id'),
@@ -422,9 +431,16 @@ class IntlClaimService
     public function createDocument($intlClaimId, array $input, $userId)
     {
         $intlClaimId = apiPositiveId($intlClaimId, 'intlClaimId');
-        $case = $this->caseRowToInput($this->getCaseRow($intlClaimId));
         $document = $this->validateDocumentInput($input, true);
-        $documentId = $this->insertDocument($intlClaimId, $case, $document, (string)$userId);
+        $this->conn->beginTransaction();
+        try {
+            $case = $this->caseRowToInput($this->getCaseRow($intlClaimId, true));
+            $documentId = $this->insertDocument($intlClaimId, $case, $document, (string)$userId);
+            $this->conn->commit();
+        } catch (Throwable $exception) {
+            $this->conn->rollBack();
+            throw $exception;
+        }
         return $this->getDocument($intlClaimId, $documentId);
     }
 
@@ -432,40 +448,46 @@ class IntlClaimService
     {
         $intlClaimId = apiPositiveId($intlClaimId, 'intlClaimId');
         $documentId = apiPositiveId($documentId, 'documentId');
-        $case = $this->caseRowToInput($this->getCaseRow($intlClaimId));
-        $current = $this->getDocument($intlClaimId, $documentId);
         $data = $this->validateDocumentInput($input, false);
         if (!$data) {
             throw new InvalidArgumentException('Nincs frissíthető mező.');
         }
+        $this->conn->beginTransaction();
+        try {
+            $case = $this->caseRowToInput($this->getCaseRow($intlClaimId, true));
+            $current = $this->getDocument($intlClaimId, $documentId);
+            $merged = array_merge([
+                'documentTypeId' => $current['documentTypeId'],
+                'correctionSuffix' => $current['correctionSuffix'],
+            ], $data);
+            $data['fullNumber'] = $this->buildDocumentNumber($case, $merged['documentTypeId'], $merged['correctionSuffix']);
+            $this->ensureDocumentIsUnique($case['awbNumber'], $merged['documentTypeId'], $merged['correctionSuffix'], $documentId);
 
-        $merged = array_merge([
-            'documentTypeId' => $current['documentTypeId'],
-            'correctionSuffix' => $current['correctionSuffix'],
-        ], $data);
-        $data['fullNumber'] = $this->buildDocumentNumber($case, $merged['documentTypeId'], $merged['correctionSuffix']);
-        $this->ensureDocumentIsUnique($case['awbNumber'], $merged['documentTypeId'], $merged['correctionSuffix'], $documentId);
-
-        $columns = [
-            'documentTypeId' => 'document_type_id', 'correctionSuffix' => 'correction_suffix',
-            'fullNumber' => 'full_number', 'printed' => 'printed', 'printOrder' => 'print_order',
-        ];
-        $sets = [];
-        $parameters = [];
-        foreach ($data as $key => $value) {
-            $sets[] = $columns[$key] . ' = :' . $key;
-            $parameters[':' . $key] = $value;
+            $columns = [
+                'documentTypeId' => 'document_type_id', 'correctionSuffix' => 'correction_suffix',
+                'fullNumber' => 'full_number', 'printed' => 'printed', 'printOrder' => 'print_order',
+            ];
+            $sets = [];
+            $parameters = [];
+            foreach ($data as $key => $value) {
+                $sets[] = $columns[$key] . ' = :' . $key;
+                $parameters[':' . $key] = $value;
+            }
+            $sets[] = 'updated_by = :updatedBy';
+            $sets[] = 'updated_at = CURRENT_TIMESTAMP';
+            $parameters[':updatedBy'] = (string)$userId;
+            $parameters[':claimId'] = $intlClaimId;
+            $parameters[':documentId'] = $documentId;
+            $stmt = $this->conn->prepare(
+                'UPDATE tbl_intl_claim_document SET ' . implode(', ', $sets) .
+                ' WHERE intl_claim_id = :claimId AND document_id = :documentId AND is_deleted = 0'
+            );
+            $stmt->execute($parameters);
+            $this->conn->commit();
+        } catch (Throwable $exception) {
+            $this->conn->rollBack();
+            throw $exception;
         }
-        $sets[] = 'updated_by = :updatedBy';
-        $sets[] = 'updated_at = CURRENT_TIMESTAMP';
-        $parameters[':updatedBy'] = (string)$userId;
-        $parameters[':claimId'] = $intlClaimId;
-        $parameters[':documentId'] = $documentId;
-        $stmt = $this->conn->prepare(
-            'UPDATE tbl_intl_claim_document SET ' . implode(', ', $sets) .
-            ' WHERE intl_claim_id = :claimId AND document_id = :documentId AND is_deleted = 0'
-        );
-        $stmt->execute($parameters);
         return $this->getDocument($intlClaimId, $documentId);
     }
 
@@ -547,7 +569,7 @@ class IntlClaimService
 
     private function caseSelect($extraColumns)
     {
-        return "SELECT c.intl_claim_id AS intlClaimId, c.protocol_seq AS protocolSeq,
+        return "SELECT c.intl_claim_id AS intlClaimId, c.protocol_seq AS protocolSeq, c.status,
                        c.protocol_type_id AS protocolTypeId, pt.code AS protocolTypeCode,
                        c.protocol_sub_seq AS protocolSubSeq, c.protocol_year AS protocolYear,
                        c.handler_id AS handlerId, h.handler_name AS handlerName,
@@ -559,7 +581,9 @@ class IntlClaimService
                        c.event_date_type_id AS eventDateTypeId, et.type_name AS eventDateTypeName,
                        c.invoice_fulfillment_date AS invoiceFulfillmentDate,
                        c.result_id AS resultId, r.short_hu AS resultShortHu, r.short_en AS resultShortEn,
-                       r.long_text AS resultLongText, c.investigation_text AS investigationText,
+                       r.long_text AS resultLongText,
+                       c.reason_id AS reasonId, rs.short_hu AS reasonShortHu, rs.short_en AS reasonShortEn,
+                       rs.long_text AS reasonLongText, c.investigation_text AS investigationText,
                        c.amount_huf AS amountHuf, c.amount_eur AS amountEur,
                        c.exchange_rate AS exchangeRate, c.rate_date AS rateDate, c.note,
                        c.finance_handover_date AS financeHandoverDate, c.finance_note AS financeNote,
@@ -572,12 +596,16 @@ class IntlClaimService
                 LEFT JOIN tbl_intl_document_type pt ON pt.document_type_id = c.protocol_type_id
                 JOIN tbl_intl_event_date_type et ON et.event_date_type_id = c.event_date_type_id
                 JOIN tbl_intl_investigation_result r ON r.result_id = c.result_id
+                JOIN tbl_intl_investigation_reason rs ON rs.reason_id = c.reason_id
                 LEFT JOIN tbl_intl_finance_status fs ON fs.finance_status_id = c.finance_status_id";
     }
 
-    private function getCaseRow($intlClaimId)
+    private function getCaseRow($intlClaimId, $forUpdate = false)
     {
-        $stmt = $this->conn->prepare('SELECT * FROM tbl_intl_claim_case WHERE intl_claim_id = :id AND is_deleted = 0');
+        $stmt = $this->conn->prepare(
+            'SELECT * FROM tbl_intl_claim_case WHERE intl_claim_id = :id AND is_deleted = 0' .
+            ($forUpdate ? ' FOR UPDATE' : '')
+        );
         $stmt->execute([':id' => $intlClaimId]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
         if (!$row) {
@@ -589,7 +617,7 @@ class IntlClaimService
     private function caseRowToInput(array $row)
     {
         return [
-            'protocolSeq' => (int)$row['protocol_seq'],
+            'protocolSeq' => $row['protocol_seq'] === null ? null : (int)$row['protocol_seq'],
             'protocolTypeId' => $row['protocol_type_id'] === null ? null : (int)$row['protocol_type_id'],
             'protocolSubSeq' => (int)$row['protocol_sub_seq'],
             'protocolYear' => (int)$row['protocol_year'],
@@ -733,6 +761,9 @@ class IntlClaimService
             throw new InvalidArgumentException('Érvénytelen hivatkozás: documentTypeId.');
         }
 
+        if ($case['protocolSeq'] === null) {
+            return null;
+        }
         $number = $code . $case['protocolSeq'] . '/' . $case['protocolYear'];
         return $suffix !== '' ? $number . '/' . $suffix : $number;
     }
@@ -819,10 +850,10 @@ class IntlClaimService
         }
 
         $fields = [
-            'protocolTypeId', 'protocolSeq', 'protocolSubSeq', 'protocolYear', 'handlerId', 'serviceType', 'senderName',
+            'protocolTypeId', 'protocolSeq', 'protocolSubSeq', 'protocolYear', 'status', 'handlerId', 'serviceType', 'senderName',
             'costBearerName', 'consigneeName', 'claimantType', 'awbNumber', 'folderPath',
             'weightData', 'protocolDate', 'eventDate', 'eventDateTypeId', 'invoiceFulfillmentDate',
-            'resultId', 'investigationText', 'amountHuf', 'amountEur', 'rateDate', 'note',
+            'resultId', 'reasonId', 'investigationText', 'amountHuf', 'amountEur', 'rateDate', 'note',
             'financeHandoverDate', 'financeNote', 'eposInvoiced', 'financeStatusId',
         ];
         foreach ($input as $key => $value) {
@@ -830,9 +861,15 @@ class IntlClaimService
                 throw new InvalidArgumentException("Ismeretlen mező: $key.");
             }
         }
+        if (array_key_exists('status', $input)) {
+            if ($requireAll) {
+                throw new InvalidArgumentException('Az új ügy státusza csak nyitott lehet.');
+            }
+            $this->validateEnum($input['status'], self::CLAIM_STATUSES, 'status');
+        }
         $required = [
             'protocolTypeId', 'handlerId', 'serviceType', 'senderName', 'costBearerName', 'consigneeName',
-            'claimantType', 'awbNumber', 'protocolDate', 'eventDate', 'eventDateTypeId', 'resultId',
+            'claimantType', 'awbNumber', 'protocolDate', 'eventDate', 'eventDateTypeId', 'resultId', 'reasonId',
         ];
         foreach ($required as $key) {
             if (($requireAll && !array_key_exists($key, $input)) ||
@@ -844,7 +881,7 @@ class IntlClaimService
             throw new InvalidArgumentException('Az amountHuf vagy az amountEur megadása kötelező.');
         }
 
-        foreach (['protocolTypeId', 'protocolSeq', 'handlerId', 'eventDateTypeId', 'resultId', 'financeStatusId'] as $key) {
+        foreach (['protocolTypeId', 'protocolSeq', 'handlerId', 'eventDateTypeId', 'resultId', 'reasonId', 'financeStatusId'] as $key) {
             if (array_key_exists($key, $input) && $input[$key] !== null) {
                 $input[$key] = apiPositiveId($input[$key], $key);
             }
@@ -979,6 +1016,7 @@ class IntlClaimService
             'handlerId' => ['tbl_intl_claim_handler', 'handler_id', 'active = 1'],
             'eventDateTypeId' => ['tbl_intl_event_date_type', 'event_date_type_id', '1 = 1'],
             'resultId' => ['tbl_intl_investigation_result', 'result_id', '1 = 1'],
+            'reasonId' => ['tbl_intl_investigation_reason', 'reason_id', '1 = 1'],
             'financeStatusId' => ['tbl_intl_finance_status', 'finance_status_id', '1 = 1'],
         ] as $key => [$table, $column, $extra]) {
             if (!array_key_exists($key, $data) || $data[$key] === null) {
