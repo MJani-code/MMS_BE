@@ -6,5 +6,9 @@ vendor/
 api/reports/logs/
 api/task/d4me/logs/
 api/task/logs/
+database/seeds/
+database/migrations/
+database/migrations/
+lib/logs/
 .DS_Store
 **/.DS_Store

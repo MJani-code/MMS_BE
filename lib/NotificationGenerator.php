@@ -76,12 +76,16 @@ class NotificationGenerator
     }
 
     /**
-     * Feliratkozott felhasználók lekérdezése cég és értesítéstípus alapján
+     * Feliratkozott felhasználók lekérdezése cég, értesítéstípus és opcionális státusz alapján.
      */
-    private function getSubscribedUsersByCompanyId($companyId, $subscriptionName = array(), $anyCompanySubscriptionName = null)
+    private function getSubscribedUsersByCompanyId($companyId, $subscriptionName = array(), $anyCompanySubscriptionName = null, $statusId = null)
     {
         try {
             $subscriptionNames = array_values(array_filter((array) $subscriptionName));
+            $anyCompanySubscriptionNames = array_values(array_filter((array) $anyCompanySubscriptionName));
+            if ($statusId !== null && (int) $statusId <= 0) {
+                return [];
+            }
             $params = [];
 
             // Cégfüggetlen feliratkozók mindig bekerülnek, a cégesek csak a megbízott cégből
@@ -92,19 +96,29 @@ class NotificationGenerator
                 $params[] = $companyId;
                 $params = array_merge($params, $subscriptionNames);
             }
-            if (!empty($anyCompanySubscriptionName)) {
-                $conditions[] = "ns.notification_name = ?";
-                $params[] = $anyCompanySubscriptionName;
+            if (!empty($anyCompanySubscriptionNames)) {
+                $placeholders = implode(',', array_fill(0, count($anyCompanySubscriptionNames), '?'));
+                $conditions[] = "ns.notification_name IN ($placeholders)";
+                $params = array_merge($params, $anyCompanySubscriptionNames);
             }
             if (empty($conditions)) {
                 return [];
+            }
+            $where = 'u.deleted = 0 AND (' . implode(' OR ', $conditions) . ')';
+            if ($statusId !== null) {
+                $where .= ' AND EXISTS (
+                    SELECT 1
+                    FROM notification_status_subscriptions nss
+                    WHERE nss.user_id = u.id AND nss.status_id = ?
+                )';
+                $params[] = (int) $statusId;
             }
 
             $stmt = $this->pdo->prepare("
                 SELECT DISTINCT u.id, u.email, u.role_id
                 FROM users u
                 JOIN notification_subscriptions ns ON ns.user_id = u.id AND ns.is_subscribed = 1
-                WHERE u.deleted = 0 AND (" . implode(' OR ', $conditions) . ")
+                WHERE " . $where . "
             ");
             $stmt->execute($params);
             $result = $stmt->fetchAll(PDO::FETCH_ASSOC);
@@ -309,6 +323,7 @@ class NotificationGenerator
             $stmt = $this->pdo->prepare("
                 SELECT
                     t.id AS taskId,
+                    t.status_by_exohu_id AS statusId,
                     ts.name AS statusName,
                     CONCAT(tl.name, ' - ', tl.city, ', ', tl.address) AS locationName,
                     tl.box_id AS boxId,
@@ -357,6 +372,7 @@ class NotificationGenerator
             $stmt = $this->pdo->prepare("
                 SELECT
                     t.id AS taskId,
+                    t.status_by_exohu_id AS statusId,
                     ts.name AS statusName,
                     CONCAT(tl.name, ' - ', tl.city, ', ', tl.address) AS locationName,
                     tl.box_id AS boxId,
@@ -406,7 +422,12 @@ class NotificationGenerator
         $tasksByEmail = [];
         foreach ($tasks as $task) {
             $companyId = $task['responsibleCompanyId'] ?? null;
-            foreach ($this->getSubscribedUsersByCompanyId($companyId, 'sendBatchStatusChangeEmail', 'getBatchStatusChangeEmailFromAnyCompany') as $user) {
+            foreach ($this->getSubscribedUsersByCompanyId(
+                $companyId,
+                'sendBatchStatusChangeEmail',
+                'getBatchStatusChangeEmailFromAnyCompany',
+                $task['statusId'] ?? 0
+            ) as $user) {
                 // a módosítást végző user nem kap értesítést a saját módosításáról
                 if (!empty($user['email']) && (string) $user['id'] !== (string) ($task['updatedBy'] ?? '')) {
                     $tasksByEmail[$user['email']][$task['taskId']] = $task;
@@ -506,7 +527,12 @@ class NotificationGenerator
         }
 
         $emails = [];
-        foreach ($this->getSubscribedUsersByCompanyId($companyId, 'sendStatusChangeEmail', 'getStatusChangeEmailFromAnyCompany') as $user) {
+        foreach ($this->getSubscribedUsersByCompanyId(
+            $companyId,
+            'sendStatusChangeEmail',
+            'getStatusChangeEmailFromAnyCompany',
+            $taskDetails['statusId'] ?? 0
+        ) as $user) {
             // a módosítást végző user nem kap értesítést a saját módosításáról
             if ((string) $user['id'] === (string) ($taskDetails['updatedBy'] ?? '')) {
                 continue;
