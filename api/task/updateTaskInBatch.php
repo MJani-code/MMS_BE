@@ -192,8 +192,12 @@ class updateTaskInBatch
                 $smtpFromName
             );
 
+            global $test, $stage;
+            $environmentSuffix = $test ? ' (Teszt)' : ($stage ? ' (Stage)' : '');
+            $subject = 'Feladatok státuszváltozása' . $environmentSuffix;
+
             if (!$notificationGenerator->sendBatchStatusChangeEmail(
-                'Feladatok státuszváltozása (Teszt)',
+                $subject,
                 'Az alábbi feladatok státusza megváltozott.',
                 $this->pendingStatusName,
                 $this->changedTaskIds
