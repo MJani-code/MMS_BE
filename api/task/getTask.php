@@ -94,6 +94,12 @@ class FilterTask
         return str_replace(['\\', '%', '_'], ['\\\\', '\\%', '\\_'], (string)$value);
     }
 
+    private function dateBoundary($value, $endOfDay)
+    {
+        $value = str_replace('T', ' ', trim((string)$value));
+        return strlen($value) === 10 ? $value . ($endOfDay ? ' 23:59:59' : ' 00:00:00') : $value;
+    }
+
     private function applyClientFilters(array &$where, array &$params)
     {
         if (!is_array($this->filters) || empty($this->filters)) {
@@ -131,6 +137,24 @@ class FilterTask
         if (isset($this->filters['address']) && trim((string)$this->filters['address']) !== '') {
             $params[':f_address'] = '%' . $this->escapeLike(trim((string)$this->filters['address'])) . '%';
             $where[] = "tl.address LIKE :f_address ESCAPE '\\\\'";
+        }
+
+        if (isset($this->filters['createdBy']) && trim((string)$this->filters['createdBy']) !== '') {
+            $params[':f_created_by'] = '%' . $this->escapeLike(trim((string)$this->filters['createdBy'])) . '%';
+            $where[] = "CONCAT(UPPER(LEFT(u.last_name, 1)), UPPER(LEFT(u.first_name, 1))) LIKE :f_created_by ESCAPE '\\\\'";
+        }
+
+        if (!empty($this->filters['priorityId'])) {
+            $priorityIds = array_values(array_filter(array_map('intval', (array)$this->filters['priorityId']), fn($id) => $id > 0));
+            if ($priorityIds) {
+                $placeholders = [];
+                foreach ($priorityIds as $idx => $id) {
+                    $key = ':f_priority_' . $idx;
+                    $placeholders[] = $key;
+                    $params[$key] = $id;
+                }
+                $where[] = 'EXISTS (SELECT 1 FROM task_priorities tp_filter WHERE tp_filter.task_id = t.id AND tp_filter.priority_id IN (' . implode(', ', $placeholders) . '))';
+            }
         }
 
         if (isset($this->filters['box_id']) && trim((string)$this->filters['box_id']) !== '') {
@@ -198,17 +222,17 @@ class FilterTask
         }
 
         if (isset($this->filters['createdAtFrom']) && trim((string)$this->filters['createdAtFrom']) !== '') {
-            $params[':f_created_from'] = trim((string)$this->filters['createdAtFrom']) . ' 00:00:00';
+            $params[':f_created_from'] = $this->dateBoundary($this->filters['createdAtFrom'], false);
             $where[] = 't.created_at >= :f_created_from';
         }
 
         if (isset($this->filters['createdAtTo']) && trim((string)$this->filters['createdAtTo']) !== '') {
-            $params[':f_created_to'] = trim((string)$this->filters['createdAtTo']) . ' 23:59:59';
+            $params[':f_created_to'] = $this->dateBoundary($this->filters['createdAtTo'], true);
             $where[] = 't.created_at <= :f_created_to';
         }
 
         if (isset($this->filters['delivery_dateFrom']) && trim((string)$this->filters['delivery_dateFrom']) !== '') {
-            $params[':f_delivery_from'] = trim((string)$this->filters['delivery_dateFrom']) . ' 00:00:00';
+            $params[':f_delivery_from'] = $this->dateBoundary($this->filters['delivery_dateFrom'], false);
             $where[] = "EXISTS (
                 SELECT 1
                 FROM task_dates td_filter
@@ -218,7 +242,7 @@ class FilterTask
         }
 
         if (isset($this->filters['delivery_dateTo']) && trim((string)$this->filters['delivery_dateTo']) !== '') {
-            $params[':f_delivery_to'] = trim((string)$this->filters['delivery_dateTo']) . ' 23:59:59';
+            $params[':f_delivery_to'] = $this->dateBoundary($this->filters['delivery_dateTo'], true);
             $where[] = "EXISTS (
                 SELECT 1
                 FROM task_dates td_filter2
@@ -228,7 +252,7 @@ class FilterTask
         }
 
         if (isset($this->filters['planned_delivery_dateFrom']) && trim((string)$this->filters['planned_delivery_dateFrom']) !== '') {
-            $params[':f_planned_delivery_from'] = trim((string)$this->filters['planned_delivery_dateFrom']) . ' 00:00:00';
+            $params[':f_planned_delivery_from'] = $this->dateBoundary($this->filters['planned_delivery_dateFrom'], false);
             $where[] = "EXISTS (
                 SELECT 1
                 FROM task_dates td_filter3
@@ -238,7 +262,7 @@ class FilterTask
         }
 
         if (isset($this->filters['planned_delivery_dateTo']) && trim((string)$this->filters['planned_delivery_dateTo']) !== '') {
-            $params[':f_planned_delivery_to'] = trim((string)$this->filters['planned_delivery_dateTo']) . ' 23:59:59';
+            $params[':f_planned_delivery_to'] = $this->dateBoundary($this->filters['planned_delivery_dateTo'], true);
             $where[] = "EXISTS (
                 SELECT 1
                 FROM task_dates td_filter4
@@ -355,6 +379,33 @@ class FilterTask
         ];
     }
 
+    public function getStatusCounts()
+    {
+        $authentication = $this->auth->authenticate(4);
+        if ($authentication['status'] !== 200) {
+            return ['status' => $authentication['status'], 'message' => $authentication['message']];
+        }
+
+        try {
+            $searchData = $this->buildSearchWhereClause($authentication['data']->companyId, $authentication['data']->permissions);
+            $where = $searchData['where'] ? ' WHERE ' . implode(' AND ', $searchData['where']) : '';
+            $sql = "SELECT t.status_by_exohu_id AS statusId, COUNT(DISTINCT t.id) AS count
+                FROM tasks t
+                LEFT JOIN task_locations tl ON tl.id = t.task_locations_id
+                LEFT JOIN task_statuses ts ON ts.id = t.status_by_exohu_id
+                LEFT JOIN users u ON u.id = t.created_by" . $where . "
+                GROUP BY t.status_by_exohu_id";
+            $stmt = $this->conn->prepare($sql);
+            foreach ($searchData['params'] as $key => $value) {
+                $stmt->bindValue($key, $value);
+            }
+            $stmt->execute();
+            return ['status' => 200, 'data' => $stmt->fetchAll(PDO::FETCH_ASSOC)];
+        } catch (Exception $e) {
+            return ['status' => 500, 'message' => $e->getMessage()];
+        }
+    }
+
     private function getPaginatedTaskIds($companyId, $permissions)
     {
         $searchData = $this->buildSearchWhereClause($companyId, $permissions);
@@ -377,7 +428,7 @@ class FilterTask
             FROM tasks t
             LEFT JOIN task_locations tl ON tl.id = t.task_locations_id
             LEFT JOIN task_statuses ts ON ts.id = t.status_by_exohu_id
-            LEFT JOIN task_dates td ON td.task_id = t.id
+            LEFT JOIN (SELECT task_id, MIN(planned_delivery_date) AS planned_delivery_date, MIN(delivery_date) AS delivery_date FROM task_dates GROUP BY task_id) td ON td.task_id = t.id
             LEFT JOIN users u ON u.id = t.created_by
         ";
 
@@ -397,7 +448,7 @@ class FilterTask
         $totalCount = intval($countStmt->fetchColumn() ?: 0);
 
         $idsSql = "
-            SELECT DISTINCT t.id
+            SELECT t.id
             " . $baseFrom . "
             " . $whereSql . "
             ORDER BY " . $orderBySql . "
@@ -498,7 +549,7 @@ class FilterTask
                 'others' => "
                         LEFT JOIN task_statuses ts on ts.id = t.status_by_exohu_id
                         LEFT JOIN task_locations tl on tl.id = t.task_locations_id
-                        LEFT JOIN task_dates td on td.task_id = t.id
+                        LEFT JOIN (SELECT task_id, MIN(planned_delivery_date) AS planned_delivery_date, MIN(delivery_date) AS delivery_date FROM task_dates GROUP BY task_id) td on td.task_id = t.id
                         LEFT JOIN users u on u.id = t.created_by
                         ",
                 'conditions' => implode(' AND ', $baseTaskConditions),
@@ -705,6 +756,10 @@ $sortDesc     = $body['sortDesc'] ?? ($filters['sortDesc'] ?? null);
 $auth = new Auth($conn, $token, $secretkey);
 
 $filterTask = new FilterTask($conn, $response, $auth, $tofShopIdUrl, $getAllActivePointsUrl, $user, $password, $statusId, $itemsPerPage, $page, $searchText, $filters, $locale, $sortBy, $sortDesc);
+if (!empty($body['countsOnly'])) {
+    echo json_encode($filterTask->getStatusCounts(), JSON_UNESCAPED_UNICODE);
+    exit;
+}
 $filterTask->getTaskData();
 $filterTask->dataManipulation($response);
 echo json_encode($response, JSON_UNESCAPED_UNICODE);
